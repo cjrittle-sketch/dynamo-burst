@@ -133,6 +133,48 @@ class SplitTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("bad job_id", result.stderr)
 
+    def test_non_object_job_json_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            jobs_dir = root / "jobs"
+            jobs_dir.mkdir()
+
+            for content in (["not", "an", "object"], "not an object"):
+                with self.subTest(content=content):
+                    self.write_job(jobs_dir, "job.json", content)
+
+                    result = self.run_split(jobs_dir, 1, root / "shards")
+
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("job must be a JSON object", result.stderr)
+
+    def test_missing_job_id_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            jobs_dir = root / "jobs"
+            jobs_dir.mkdir()
+            self.write_job(
+                jobs_dir,
+                "job.json",
+                {"prompt_text": "Prompt"},
+            )
+
+            result = self.run_split(jobs_dir, 1, root / "shards")
+
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("bad job_id None", result.stderr)
+
+    def test_empty_jobs_directory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            jobs_dir = root / "jobs"
+            jobs_dir.mkdir()
+
+            result = self.run_split(jobs_dir, 1, root / "shards")
+
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("no job JSON files", result.stderr)
+
 
 class CollectTests(unittest.TestCase):
     def write_expected_jobs(self, shards_dir, job_ids):
