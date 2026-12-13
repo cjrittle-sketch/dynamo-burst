@@ -17,18 +17,21 @@ class SplitTests(unittest.TestCase):
         path.write_text(json.dumps(job), encoding="utf-8")
         return path
 
-    def run_split(self, jobs_dir, shards, out_dir):
+    def run_split(self, jobs_dir, shards, out_dir, clean_shards=False):
+        command = [
+            sys.executable,
+            str(SPLIT),
+            "--jobs-dir",
+            str(jobs_dir),
+            "--shards",
+            str(shards),
+            "--out-dir",
+            str(out_dir),
+        ]
+        if clean_shards:
+            command.append("--clean-shards")
         return subprocess.run(
-            [
-                sys.executable,
-                str(SPLIT),
-                "--jobs-dir",
-                str(jobs_dir),
-                "--shards",
-                str(shards),
-                "--out-dir",
-                str(out_dir),
-            ],
+            command,
             capture_output=True,
             text=True,
             check=False,
@@ -93,6 +96,50 @@ class SplitTests(unittest.TestCase):
                 shard_ids,
                 [["job-0", "job-3"], ["job-1", "job-4"], ["job-2"]],
             )
+
+    def test_existing_shard_files_survive_rerun_by_default(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            jobs_dir = root / "jobs"
+            jobs_dir.mkdir()
+            self.write_job(
+                jobs_dir,
+                "job.json",
+                {"job_id": "job-1", "prompt_text": "Prompt"},
+            )
+            out_dir = root / "shards"
+            out_dir.mkdir()
+            stale_shard = out_dir / "shard-9999.json"
+            stale_shard.write_text("stale", encoding="utf-8")
+
+            result = self.run_split(jobs_dir, 1, out_dir)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(stale_shard.read_text(encoding="utf-8"), "stale")
+
+    def test_clean_shards_removes_stale_shards_and_preserves_other_files(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            jobs_dir = root / "jobs"
+            jobs_dir.mkdir()
+            self.write_job(
+                jobs_dir,
+                "job.json",
+                {"job_id": "job-1", "prompt_text": "Prompt"},
+            )
+            out_dir = root / "shards"
+            out_dir.mkdir()
+            (out_dir / "shard-9999.json").write_text(
+                "stale", encoding="utf-8"
+            )
+            unrelated = out_dir / "notes.json"
+            unrelated.write_text("keep", encoding="utf-8")
+
+            result = self.run_split(jobs_dir, 1, out_dir, clean_shards=True)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((out_dir / "shard-9999.json").exists())
+            self.assertEqual(unrelated.read_text(encoding="utf-8"), "keep")
 
     def test_prompt_file_is_inlined(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -304,7 +351,7 @@ class CollectTests(unittest.TestCase):
             )
             self.assertEqual(manifest["missing"], ["job-2"])
 
-    def test_unknown_result_job_id_is_ignored(self):
+    def test_unknown_result_job_id_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             shards_dir = root / "shards"
@@ -317,21 +364,9 @@ class CollectTests(unittest.TestCase):
 
             result = self.run_collect(results_dir, shards_dir, out_dir)
 
-            self.assertEqual(result.returncode, 0, result.stderr)
-            manifest = json.loads(
-                (out_dir / "manifest.json").read_text(encoding="utf-8")
-            )
-            self.assertEqual(manifest["total_jobs"], 1)
-            self.assertEqual(manifest["ok"], 1)
-            result_records = [
-                json.loads(line)
-                for line in (out_dir / "results.jsonl")
-                .read_text(encoding="utf-8")
-                .splitlines()
-            ]
-            self.assertEqual(
-                [record["job_id"] for record in result_records], ["job-1"]
-            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("unknown result job_id 'unknown-job'", result.stderr)
+            self.assertFalse(out_dir.exists())
 
     def test_malformed_result_json_crashes_before_writing_output(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

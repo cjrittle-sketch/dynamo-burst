@@ -21,6 +21,7 @@ the results. Not a daily driver. Not for private data.
 ```bash
 # 1. Split Dynamo-shaped job JSONs into K shards (K <= 256)
 python3 tools/split.py --jobs-dir /path/to/jobs --shards 32 --out-dir shards/
+# Add --clean-shards to remove pre-existing shard-*.json files before writing.
 
 # 2. Commit + push the shards
 git add shards/ && git commit -m "burst: <name> <K> shards" && git push

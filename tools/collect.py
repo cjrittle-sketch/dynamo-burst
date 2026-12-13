@@ -64,8 +64,9 @@ def main() -> None:
             with open(os.path.join(subdir, fn), encoding="utf-8") as fh:
                 rec = json.load(fh)
             jid = rec.get("job_id")
-            if jid:
-                found[jid] = rec
+            if not isinstance(jid, str) or jid not in expected:
+                fail(f"unknown result job_id {jid!r}")
+            found[jid] = rec
 
     ok_recs, failed, missing = [], [], []
     for jid in sorted(expected):
