@@ -65,6 +65,12 @@ to mine, spam, attack, or evade rate limits elsewhere.
   clamped to 1–32000 by both the splitter and worker.
 - The workflow sets artifact retention to 7 days. Deleting artifacts after
   collection is a manual step; the workflow does not do it automatically.
+- `tools/split.py` leaves existing files in `--out-dir` untouched unless
+  `--clean-shards` is passed. That flag removes existing `shard-*.json` files
+  before writing the new shard set; unrelated files are preserved.
+- `tools/collect.py` rejects any result whose `job_id` is not present in the
+  dispatched shard files. Unknown result IDs are an error, not silently
+  ignored.
 
 These checks do not enforce the public-safe content rules or the operational
 guidance above. Burst operators must follow them themselves.

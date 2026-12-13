@@ -12,6 +12,7 @@ this check exists so a sensitive job can never accidentally ride a burst.
 
 Usage:
   python3 tools/split.py --jobs-dir /path/to/jobs --shards 32 --out-dir shards/
+  # Add --clean-shards to remove pre-existing shard-*.json files first.
 """
 
 from __future__ import annotations
@@ -83,6 +84,11 @@ def main() -> None:
     ap.add_argument("--jobs-dir", required=True)
     ap.add_argument("--shards", required=True, type=int)
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument(
+        "--clean-shards",
+        action="store_true",
+        help="remove pre-existing shard-*.json files from --out-dir",
+    )
     args = ap.parse_args()
 
     if not 1 <= args.shards <= 256:
@@ -102,6 +108,13 @@ def main() -> None:
         fail("duplicate job_id values in input jobs")
 
     os.makedirs(args.out_dir, exist_ok=True)
+    if args.clean_shards:
+        for name in os.listdir(args.out_dir):
+            path = os.path.join(args.out_dir, name)
+            if name.startswith("shard-") and name.endswith(".json") \
+                    and os.path.isfile(path):
+                os.remove(path)
+
     buckets: list[list[dict]] = [[] for _ in range(args.shards)]
     for i, job in enumerate(jobs):
         buckets[i % args.shards].append(job)
