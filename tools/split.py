@@ -23,6 +23,7 @@ import re
 import sys
 
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SHARD_FILE_RE = re.compile(r"^shard-\d{4}\.json$")
 MAX_TOKENS_CAP = 32000
 
 
@@ -32,8 +33,11 @@ def fail(msg: str) -> None:
 
 
 def load_job(path: str) -> dict:
-    with open(path, "r", encoding="utf-8") as fh:
-        job = json.load(fh)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            job = json.load(fh)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"{path}: could not read job JSON: {exc}")
     if not isinstance(job, dict):
         fail(f"{path}: job must be a JSON object")
 
@@ -56,9 +60,15 @@ def load_job(path: str) -> dict:
         pf = job["prompt_file"]
         if not isinstance(pf, str) or not os.path.isfile(pf):
             fail(f"{path}: job {job_id} prompt_file missing: {pf!r}")
-        with open(pf, "r", encoding="utf-8") as fh:
-            job["prompt_text"] = fh.read()
+        try:
+            with open(pf, "r", encoding="utf-8") as fh:
+                job["prompt_text"] = fh.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            fail(f"{path}: job {job_id} could not read prompt_file: {exc}")
         del job["prompt_file"]
+
+    if not isinstance(job.get("prompt_text"), str):
+        fail(f"{path}: job {job_id} prompt_text must be a string")
 
     mot = job.get("max_output_tokens", 4000)
     try:
@@ -102,6 +112,15 @@ def main() -> None:
         fail("duplicate job_id values in input jobs")
 
     os.makedirs(args.out_dir, exist_ok=True)
+    try:
+        for name in os.listdir(args.out_dir):
+            if SHARD_FILE_RE.fullmatch(name):
+                path = os.path.join(args.out_dir, name)
+                if os.path.isdir(path):
+                    fail(f"cannot replace shard output directory: {path}")
+                os.remove(path)
+    except OSError as exc:
+        fail(f"could not clean old shard outputs: {exc}")
     buckets: list[list[dict]] = [[] for _ in range(args.shards)]
     for i, job in enumerate(jobs):
         buckets[i % args.shards].append(job)

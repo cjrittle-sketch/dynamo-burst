@@ -25,14 +25,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
+import urllib.error
 import urllib.request
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
 DEFAULT_MAX_TOKENS = 4000
 MAX_TOKENS_CAP = 32000
 RETRIES = 6
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 def ollama_generate(prompt: str, model: str, max_tokens: int) -> dict:
@@ -54,19 +57,29 @@ def ollama_generate(prompt: str, model: str, max_tokens: int) -> dict:
         try:
             with urllib.request.urlopen(req, timeout=900) as resp:
                 return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            last_err = exc
+            if exc.code not in (408, 429, 500, 502, 503, 504):
+                raise RuntimeError(f"ollama returned HTTP {exc.code}: {exc.reason}") from exc
         except Exception as exc:  # noqa: BLE001 - retry transient runner faults
             last_err = exc
-            time.sleep(5 * (attempt + 1))
+            if not isinstance(exc, (urllib.error.URLError, TimeoutError, OSError)):
+                raise
+        if attempt + 1 == RETRIES:
+            break
+        time.sleep(5 * (attempt + 1))
     raise RuntimeError(f"ollama generate failed after {RETRIES} retries: {last_err}")
 
 
 def run_job(job: dict, model: str) -> dict:
     job_id = job["job_id"]
-    prompt = job["prompt_text"]
-    max_tokens = int(job.get("max_output_tokens", DEFAULT_MAX_TOKENS))
-    max_tokens = max(1, min(max_tokens, MAX_TOKENS_CAP))
     t0 = time.time()
     try:
+        prompt = job.get("prompt_text")
+        if not isinstance(prompt, str):
+            raise ValueError("prompt_text must be a string")
+        max_tokens = int(job.get("max_output_tokens", DEFAULT_MAX_TOKENS))
+        max_tokens = max(1, min(max_tokens, MAX_TOKENS_CAP))
         resp = ollama_generate(prompt, model, max_tokens)
         return {
             "job_id": job_id,
@@ -92,23 +105,53 @@ def main() -> int:
     ap.add_argument("--model", required=True, help="Ollama model tag")
     args = ap.parse_args()
 
-    with open(args.shard, "r", encoding="utf-8") as fh:
-        jobs = json.load(fh)
+    try:
+        with open(args.shard, "r", encoding="utf-8") as fh:
+            jobs = json.load(fh)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"could not read shard JSON: {exc}", file=sys.stderr)
+        return 2
     if not isinstance(jobs, list):
         print("shard file must contain a JSON list of jobs", file=sys.stderr)
         return 2
-    os.makedirs(args.out, exist_ok=True)
+
+    seen_ids = set()
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        job_id = job.get("job_id")
+        if isinstance(job_id, str) and JOB_ID_RE.fullmatch(job_id):
+            if job_id in seen_ids:
+                print(f"duplicate job_id in shard: {job_id}", file=sys.stderr)
+                return 2
+            seen_ids.add(job_id)
+
+    try:
+        os.makedirs(args.out, exist_ok=True)
+    except OSError as exc:
+        print(f"could not create output directory: {exc}", file=sys.stderr)
+        return 2
 
     ok = failed = 0
     for job in jobs:
-        if not isinstance(job, dict) or "job_id" not in job or "prompt_text" not in job:
+        if not isinstance(job, dict):
             print(f"skipping malformed job entry: {str(job)[:120]}", file=sys.stderr)
+            failed += 1
+            continue
+        job_id = job.get("job_id")
+        if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
+            print(f"skipping job with invalid job_id: {str(job_id)[:120]}", file=sys.stderr)
             failed += 1
             continue
         rec = run_job(job, args.model)
         out_path = os.path.join(args.out, f"{rec['job_id']}.json")
-        with open(out_path, "w", encoding="utf-8") as fh:
-            json.dump(rec, fh, ensure_ascii=False, indent=2)
+        try:
+            with open(out_path, "w", encoding="utf-8") as fh:
+                json.dump(rec, fh, ensure_ascii=False, indent=2)
+        except OSError as exc:
+            print(f"could not write result for {job_id}: {exc}", file=sys.stderr)
+            failed += 1
+            continue
         if rec["ok"]:
             ok += 1
         else:

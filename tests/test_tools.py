@@ -9,6 +9,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SPLIT = REPO_ROOT / "tools" / "split.py"
 COLLECT = REPO_ROOT / "tools" / "collect.py"
+WORKER = REPO_ROOT / "worker" / "worker.py"
 
 
 class SplitTests(unittest.TestCase):
@@ -94,6 +95,49 @@ class SplitTests(unittest.TestCase):
                 [["job-0", "job-3"], ["job-1", "job-4"], ["job-2"]],
             )
 
+    def test_rerun_removes_stale_shards_but_preserves_other_files(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            jobs_dir = root / "jobs"
+            jobs_dir.mkdir()
+            self.write_job(
+                jobs_dir,
+                "job.json",
+                {"job_id": "job-1", "prompt_text": "Prompt"},
+            )
+            out_dir = root / "shards"
+            out_dir.mkdir()
+            (out_dir / "shard-0001.json").write_text("[]", encoding="utf-8")
+            (out_dir / "notes.json").write_text("{}", encoding="utf-8")
+
+            result = self.run_split(jobs_dir, 1, out_dir)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                sorted(path.name for path in out_dir.iterdir()),
+                ["notes.json", "shard-0000.json"],
+            )
+
+    def test_shard_named_directory_reports_cleanup_error(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            jobs_dir = root / "jobs"
+            jobs_dir.mkdir()
+            self.write_job(
+                jobs_dir,
+                "job.json",
+                {"job_id": "job-1", "prompt_text": "Prompt"},
+            )
+            out_dir = root / "shards"
+            out_dir.mkdir()
+            (out_dir / "shard-0000.json").mkdir()
+
+            result = self.run_split(jobs_dir, 1, out_dir)
+
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("cannot replace shard output directory", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
     def test_prompt_file_is_inlined(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -132,6 +176,36 @@ class SplitTests(unittest.TestCase):
 
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("bad job_id", result.stderr)
+
+    def test_non_string_prompt_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            jobs_dir = root / "jobs"
+            jobs_dir.mkdir()
+            self.write_job(
+                jobs_dir,
+                "job.json",
+                {"job_id": "job-1", "prompt_text": ["not", "text"]},
+            )
+
+            result = self.run_split(jobs_dir, 1, root / "shards")
+
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("prompt_text must be a string", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_malformed_job_json_reports_error_without_traceback(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            jobs_dir = root / "jobs"
+            jobs_dir.mkdir()
+            (jobs_dir / "broken.json").write_text("{", encoding="utf-8")
+
+            result = self.run_split(jobs_dir, 1, root / "shards")
+
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("could not read job JSON", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
 
 
 class CollectTests(unittest.TestCase):
@@ -222,6 +296,110 @@ class CollectTests(unittest.TestCase):
                 (out_dir / "manifest.json").read_text(encoding="utf-8")
             )
             self.assertEqual(manifest["missing"], ["job-2"])
+
+    def test_duplicate_expected_job_id_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            shards_dir = root / "shards"
+            shards_dir.mkdir()
+            jobs = [{"job_id": "job-1"}, {"job_id": "job-1"}]
+            (shards_dir / "shard-0000.json").write_text(
+                json.dumps(jobs), encoding="utf-8"
+            )
+            results_dir = root / "results"
+            results_dir.mkdir()
+
+            result = self.run_collect(results_dir, shards_dir, root / "merged")
+
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("duplicate expected job_id", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_unrelated_json_files_in_shards_dir_are_ignored(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            shards_dir = root / "shards"
+            self.write_expected_jobs(shards_dir, ["job-1"])
+            (shards_dir / "notes.json").write_text("{}", encoding="utf-8")
+            results_dir = root / "results"
+            self.write_result(results_dir, "shard-a", "job-1")
+
+            result = self.run_collect(results_dir, shards_dir, root / "merged")
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_duplicate_results_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            shards_dir = root / "shards"
+            self.write_expected_jobs(shards_dir, ["job-1"])
+            results_dir = root / "results"
+            self.write_result(results_dir, "shard-a", "job-1")
+            self.write_result(results_dir, "shard-b", "job-1")
+
+            result = self.run_collect(results_dir, shards_dir, root / "merged")
+
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("duplicate result for job_id", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+
+class WorkerTests(unittest.TestCase):
+    def run_worker(self, shard, out_dir):
+        return subprocess.run(
+            [
+                sys.executable,
+                str(WORKER),
+                "--shard",
+                str(shard),
+                "--out",
+                str(out_dir),
+                "--model",
+                "unused",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_invalid_job_id_cannot_write_outside_output_directory(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            shard = root / "shard.json"
+            shard.write_text(
+                json.dumps(
+                    [{"job_id": "../escaped", "prompt_text": "Prompt"}]
+                ),
+                encoding="utf-8",
+            )
+            out_dir = root / "results"
+
+            result = self.run_worker(shard, out_dir)
+
+            self.assertEqual(result.returncode, 1)
+            self.assertFalse((root / "escaped.json").exists())
+            self.assertEqual(list(out_dir.iterdir()), [])
+            self.assertIn("invalid job_id", result.stderr)
+
+    def test_invalid_prompt_writes_failure_record_without_request(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            shard = root / "shard.json"
+            shard.write_text(
+                json.dumps([{"job_id": "job-1", "prompt_text": None}]),
+                encoding="utf-8",
+            )
+            out_dir = root / "results"
+
+            result = self.run_worker(shard, out_dir)
+
+            self.assertEqual(result.returncode, 1)
+            record = json.loads(
+                (out_dir / "job-1.json").read_text(encoding="utf-8")
+            )
+            self.assertFalse(record["ok"])
+            self.assertIn("prompt_text must be a string", record["error"])
+            self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":

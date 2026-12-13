@@ -21,13 +21,25 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
+
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SHARD_FILE_RE = re.compile(r"^shard-\d{4}\.json$")
 
 
 def fail(msg: str) -> None:
     print(f"collect.py ERROR: {msg}", file=sys.stderr)
     sys.exit(2)
+
+
+def load_json(path: str):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"{path}: could not read JSON: {exc}")
 
 
 def main() -> None:
@@ -45,11 +57,21 @@ def main() -> None:
     # Expected job ids from the shard files we dispatched.
     expected: dict[str, str] = {}
     for fn in sorted(os.listdir(args.shards_dir)):
-        if not fn.endswith(".json"):
+        if not SHARD_FILE_RE.fullmatch(fn):
             continue
-        with open(os.path.join(args.shards_dir, fn), encoding="utf-8") as fh:
-            for job in json.load(fh):
-                expected[job["job_id"]] = fn
+        path = os.path.join(args.shards_dir, fn)
+        jobs = load_json(path)
+        if not isinstance(jobs, list):
+            fail(f"{path}: shard must be a JSON list")
+        for job in jobs:
+            if not isinstance(job, dict):
+                fail(f"{path}: each job must be a JSON object")
+            jid = job.get("job_id")
+            if not isinstance(jid, str) or not JOB_ID_RE.fullmatch(jid):
+                fail(f"{path}: invalid job_id {jid!r}")
+            if jid in expected:
+                fail(f"duplicate expected job_id: {jid}")
+            expected[jid] = fn
 
     # Gather result records from every per-shard results subdir.
     found: dict[str, dict] = {}
@@ -60,11 +82,22 @@ def main() -> None:
         for fn in os.listdir(subdir):
             if not fn.endswith(".json"):
                 continue
-            with open(os.path.join(subdir, fn), encoding="utf-8") as fh:
-                rec = json.load(fh)
+            path = os.path.join(subdir, fn)
+            rec = load_json(path)
+            if not isinstance(rec, dict):
+                fail(f"{path}: result must be a JSON object")
             jid = rec.get("job_id")
-            if jid:
-                found[jid] = rec
+            if not isinstance(jid, str) or not JOB_ID_RE.fullmatch(jid):
+                fail(f"{path}: invalid job_id {jid!r}")
+            if jid not in expected:
+                fail(f"{path}: unexpected job_id {jid!r}")
+            if jid in found:
+                fail(f"duplicate result for job_id: {jid}")
+            if fn != f"{jid}.json":
+                fail(f"{path}: filename does not match job_id {jid!r}")
+            if not isinstance(rec.get("ok"), bool):
+                fail(f"{path}: result 'ok' must be a boolean")
+            found[jid] = rec
 
     ok_recs, failed, missing = [], [], []
     for jid in sorted(expected):
