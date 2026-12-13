@@ -155,18 +155,21 @@ class CollectTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def run_collect(self, results_dir, shards_dir, out_dir):
+    def run_collect(self, results_dir, shards_dir, out_dir, dry_run=False):
+        command = [
+            sys.executable,
+            str(COLLECT),
+            "--results-dir",
+            str(results_dir),
+            "--shards-dir",
+            str(shards_dir),
+            "--out",
+            str(out_dir),
+        ]
+        if dry_run:
+            command.append("--dry-run")
         return subprocess.run(
-            [
-                sys.executable,
-                str(COLLECT),
-                "--results-dir",
-                str(results_dir),
-                "--shards-dir",
-                str(shards_dir),
-                "--out",
-                str(out_dir),
-            ],
+            command,
             capture_output=True,
             text=True,
             check=False,
@@ -204,6 +207,42 @@ class CollectTests(unittest.TestCase):
                 {record["job_id"] for record in result_records},
                 {"job-1", "job-2", "job-3"},
             )
+
+    def test_dry_run_prints_manifest_without_writing_outputs(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            shards_dir = root / "shards"
+            self.write_expected_jobs(
+                shards_dir, ["job-ok", "job-failed", "job-missing"]
+            )
+            results_dir = root / "results"
+            results_dir.mkdir()
+            self.write_result(results_dir, "shard-0", "job-ok")
+            failed_dir = results_dir / "shard-0"
+            (failed_dir / "job-failed.json").write_text(
+                json.dumps(
+                    {"job_id": "job-failed", "ok": False, "error": "failed"}
+                ),
+                encoding="utf-8",
+            )
+            out_dir = root / "merged"
+
+            result = self.run_collect(
+                results_dir, shards_dir, out_dir, dry_run=True
+            )
+
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr, "")
+            manifest = json.loads(result.stdout)
+            self.assertEqual(manifest["total_jobs"], 3)
+            self.assertEqual(manifest["ok"], 1)
+            self.assertEqual(manifest["failed"], 1)
+            self.assertEqual(manifest["missing"], ["job-missing"])
+            self.assertEqual(
+                manifest["failed_jobs"],
+                [{"job_id": "job-failed", "error": "failed"}],
+            )
+            self.assertFalse(out_dir.exists())
 
     def test_missing_result_is_reported_and_exits_nonzero(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
