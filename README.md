@@ -44,3 +44,11 @@ Same as Dynamo (`~/workspace/free-stack/dispatch`): `job_id`, plus
 `prompt_text` (split.py inlines `prompt_file` for you) and optional
 `max_output_tokens` (default 4000, cap 32000). The `lane` field is
 ignored — burst runners only serve the local ollama lane.
+
+## Development
+
+Run the tests with `python3 -m unittest discover -s tests`.
+
+The privacy interlock in `tools/split.py` refuses any job marked
+`sensitive=true`; this must never be weakened. Code in `tools/`, `worker/`,
+and `tests/` uses only the Python standard library — do not add dependencies.
