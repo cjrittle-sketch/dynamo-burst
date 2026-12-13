@@ -35,6 +35,7 @@ def main() -> None:
     ap.add_argument("--results-dir", required=True)
     ap.add_argument("--shards-dir", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
     for d, name in ((args.results_dir, "--results-dir"),
@@ -76,7 +77,6 @@ def main() -> None:
         else:
             failed.append({"job_id": jid, "error": rec.get("error")})
 
-    os.makedirs(args.out, exist_ok=True)
     manifest = {
         "burst": "dynamo-burst",
         "collected_at": datetime.now(timezone.utc).isoformat(),
@@ -86,16 +86,20 @@ def main() -> None:
         "missing": missing,
         "failed_jobs": failed,
     }
-    with open(os.path.join(args.out, "manifest.json"), "w",
-              encoding="utf-8") as fh:
-        json.dump(manifest, fh, ensure_ascii=False, indent=2)
-    with open(os.path.join(args.out, "results.jsonl"), "w",
-              encoding="utf-8") as fh:
-        for rec in ok_recs:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    if args.dry_run:
+        print(json.dumps(manifest, ensure_ascii=False, indent=2))
+    else:
+        os.makedirs(args.out, exist_ok=True)
+        with open(os.path.join(args.out, "manifest.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(manifest, fh, ensure_ascii=False, indent=2)
+        with open(os.path.join(args.out, "results.jsonl"), "w",
+                  encoding="utf-8") as fh:
+            for rec in ok_recs:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-    print(f"collected {len(ok_recs)}/{len(expected)} ok, "
-          f"{len(failed)} failed, {len(missing)} missing -> {args.out}")
+        print(f"collected {len(ok_recs)}/{len(expected)} ok, "
+              f"{len(failed)} failed, {len(missing)} missing -> {args.out}")
     if failed or missing:
         sys.exit(1)
 
