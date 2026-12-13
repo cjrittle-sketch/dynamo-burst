@@ -223,6 +223,66 @@ class CollectTests(unittest.TestCase):
             )
             self.assertEqual(manifest["missing"], ["job-2"])
 
+    def test_unknown_result_job_id_is_ignored(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            shards_dir = root / "shards"
+            self.write_expected_jobs(shards_dir, ["job-1"])
+            results_dir = root / "results"
+            results_dir.mkdir()
+            self.write_result(results_dir, "shard-0", "job-1")
+            self.write_result(results_dir, "shard-0", "unknown-job")
+            out_dir = root / "merged"
+
+            result = self.run_collect(results_dir, shards_dir, out_dir)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            manifest = json.loads(
+                (out_dir / "manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["total_jobs"], 1)
+            self.assertEqual(manifest["ok"], 1)
+            result_records = [
+                json.loads(line)
+                for line in (out_dir / "results.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            self.assertEqual(
+                [record["job_id"] for record in result_records], ["job-1"]
+            )
+
+    def test_malformed_result_json_crashes_before_writing_output(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            shards_dir = root / "shards"
+            self.write_expected_jobs(shards_dir, ["job-1"])
+            results_dir = root / "results"
+            result_dir = results_dir / "shard-0"
+            result_dir.mkdir(parents=True)
+            (result_dir / "job-1.json").write_text("{", encoding="utf-8")
+            out_dir = root / "merged"
+
+            result = self.run_collect(results_dir, shards_dir, out_dir)
+
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("JSONDecodeError", result.stderr)
+            self.assertFalse(out_dir.exists())
+
+    def test_missing_shards_directory_exits_with_error(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            results_dir = root / "results"
+            results_dir.mkdir()
+            shards_dir = root / "missing-shards"
+            out_dir = root / "merged"
+
+            result = self.run_collect(results_dir, shards_dir, out_dir)
+
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--shards-dir not a directory", result.stderr)
+            self.assertFalse(out_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
